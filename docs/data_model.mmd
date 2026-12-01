@@ -1,0 +1,39 @@
+erDiagram
+    BATCHES ||--o{ PREPARATION_RECORDS : contains
+    BATCHES ||--o{ WELDING_RECORDS : has
+
+    BATCHES {
+        string batch_id PK
+    }
+    PREPARATION_RECORDS {
+        string record_id PK
+        date date
+        string batch_id FK
+        string employee
+        int plan_qty
+        int fact_qty
+    }
+    WELDING_RECORDS {
+        string record_id PK
+        date date
+        string batch_id FK
+        int need_qty
+    }
+    DOCUMENTATION_RECORDS {
+        string record_id PK
+        date date
+        string employee
+        int plan_docs
+        int fact_docs
+    }
+    QUALITY_ISSUES {
+        int issue_id PK
+        string source_type
+        string record_id
+        string severity
+        string error_code
+        string description
+        string status
+        datetime detected_at
+        datetime updated_at
+    }
