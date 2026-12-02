@@ -3,7 +3,11 @@ import math
 import pandas as pd
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.chart import BarChart, LineChart, Reference
+from openpyxl.chart.legend import LegendEntry
 from openpyxl.chart.axis import ChartLines
+from openpyxl.chart.series import SeriesLabel
+from openpyxl.chart.marker import DataPoint
+from openpyxl.chart.shapes import GraphicalProperties
 from openpyxl.utils import get_column_letter
 
 
@@ -27,6 +31,18 @@ def _style_table(ws):
     if date_col:
         for row in ws.iter_rows(min_row=2, min_col=date_col, max_col=date_col):
             row[0].number_format = 'dd.mm.yyyy'
+
+
+def _position_value_axis_title(chart):
+    """Keep Excel's native value-axis title layout for maximum compatibility.
+
+    A manually positioned axis-title layout can make Excel discard the drawing
+    part when opening the generated workbook. Native axis-title placement keeps
+    the title inside the chart, to the left of tick labels, and vertically centred.
+    """
+    if chart.y_axis.title:
+        chart.y_axis.title.overlay = False
+        chart.y_axis.tickLblPos = 'nextTo'
 
 
 def _nice_axis(axis, values, number_format='#,##0.##'):
@@ -77,14 +93,15 @@ def _chart_base(title, width=15.0, height=7.5):
     chart.height = height
     chart.gapWidth = 65
     chart.overlap = 0
-    chart.legend.position = 'b'
+    chart.legend.position = 'r'
     chart.legend.overlay = False
     chart.display_blanks = 'gap'
     return chart
 
 
 def _add_bar_chart(ws, data_ws, title, df, category_col, value_cols, labels, anchor,
-                   horizontal=False, stacked=False, text=False):
+                   horizontal=False, stacked=False, text=False, x_title=None, y_title=None,
+                   highlight_categories=None):
     if df.empty or category_col not in df or not set(value_cols).issubset(df.columns):
         return False
     data = df[[category_col] + value_cols].copy()
@@ -108,8 +125,9 @@ def _add_bar_chart(ws, data_ws, title, df, category_col, value_cols, labels, anc
     # content, so separate axis titles only add clutter. In openpyxl a
     # horizontal BarChart still stores categories on x_axis (TextAxis) and
     # values on y_axis (NumericAxis); Excel rotates them when rendering.
-    chart.x_axis.title = None
-    chart.y_axis.title = None
+    chart.x_axis.title = x_title
+    chart.y_axis.title = y_title
+    _position_value_axis_title(chart)
     chart.x_axis.tickLblPos = 'low'
     chart.x_axis.delete = False
     chart.y_axis.delete = False
@@ -117,6 +135,34 @@ def _add_bar_chart(ws, data_ws, title, df, category_col, value_cols, labels, anc
     cats = Reference(data_ws, min_col=min_col, min_row=min_row + 1, max_row=max_row)
     chart.add_data(data_ref, titles_from_data=True)
     chart.set_categories(cats)
+    # Explicit series colours and names make Excel match the dashboard.
+    # The issue chart uses three independent clustered series, never stacking.
+    if len(labels) > 1:
+        severity_colors = {
+            'Критическая': 'C00000',
+            'Неполные данные': 'A5A5A5',
+            'Предупреждение': 'ED7D31',
+            'План': '636EFA',
+            'Факт': 'EF553B',
+            'Потребность': '636EFA',
+            'Предыдущий период': '636EFA',
+            'Текущий период': 'EF553B',
+        }
+        for idx, series in enumerate(chart.series):
+            if idx < len(labels):
+                series.tx = SeriesLabel(v=labels[idx])
+                color = severity_colors.get(labels[idx])
+                if color:
+                    series.graphicalProperties.solidFill = color
+                    series.graphicalProperties.line.solidFill = color
+    # Highlight batches where at least one source record has fact >150% of plan.
+    if highlight_categories and len(value_cols) >= 2 and len(chart.series) >= 2:
+        fact_series = chart.series[1]
+        fact_series.data_points = [
+            DataPoint(idx=i, spPr=GraphicalProperties(solidFill='C00000'))
+            for i, category in enumerate(data[category_col].astype(str).tolist())
+            if category in highlight_categories
+        ]
     vals = [v for col in value_cols for v in data[col].tolist() if pd.notna(v)]
     # Numeric values always belong to openpyxl's y_axis (NumericAxis),
     # including horizontal BarCharts. Applying scaling to x_axis (TextAxis)
@@ -154,14 +200,15 @@ def _add_line_chart(ws, data_ws, title, df, category_col, value_cols, labels, an
     # Let Excel calculate the plot area automatically; manual positioning
     # was causing the plot to appear off-centre in some Excel versions.
     chart.layout = None
-    chart.y_axis.title = None
-    chart.x_axis.title = None
+    chart.y_axis.title = 'Количество, шт'
+    _position_value_axis_title(chart)
+    chart.x_axis.title = 'Дата'
     chart.x_axis.tickLblPos = 'low'
     chart.x_axis.numFmt = 'dd.mm.yyyy'
     chart.x_axis.tickLblSkip = 1
     chart.x_axis.tickMarkSkip = 1
     chart.x_axis.delete = False
-    chart.legend.position = 'b' if len(value_cols) > 1 else 'r'
+    chart.legend.position = 'r'
     chart.legend.overlay = False
     # Connect valid observations with straight segments, including across
     # dates with missing values; never use spline smoothing.
@@ -174,10 +221,13 @@ def _add_line_chart(ws, data_ws, title, df, category_col, value_cols, labels, an
     chart.set_categories(cats)
     # Enforce straight, continuous line segments on every series. Setting
     # chart.smooth alone is not consistently honoured by all Excel versions.
-    for series in chart.series:
+    line_colors = ['636EFA', 'EF553B']
+    for idx, series in enumerate(chart.series):
         series.smooth = False
         series.marker.symbol = 'circle'
+        series.marker.size = 7
         series.graphicalProperties.line.noFill = False
+        series.graphicalProperties.line.solidFill = line_colors[idx % len(line_colors)]
         series.graphicalProperties.line.prstDash = 'solid'
         series.graphicalProperties.line.width = 22860  # 1.8 pt
     _nice_axis(chart.y_axis, [v for col in value_cols for v in data[col].tolist() if pd.notna(v)])
@@ -185,7 +235,88 @@ def _add_line_chart(ws, data_ws, title, df, category_col, value_cols, labels, an
     return True
 
 
-def _chart_inputs(prep, weld, docs, issues, kpis):
+
+def _add_issue_chart(ws, data_ws, issue_df, anchor='L45'):
+    """Issue chart with a native Excel legend inside the chart boundary.
+
+    The visible bars remain a single sequence of individually coloured points,
+    preserving compact placement (no reserved empty severity slots). Three
+    zero-value helper series provide native legend keys without drawing bars.
+    """
+    severities = ['Критическая', 'Неполные данные', 'Предупреждение']
+    colors = {'Критическая': 'C00000', 'Неполные данные': 'A5A5A5', 'Предупреждение': 'ED7D31'}
+    if issue_df.empty:
+        return False
+    rows = []
+    for _, row in issue_df.iterrows():
+        area = str(row['Участок'])
+        first = True
+        for severity in severities:
+            value = int(row.get(severity, 0) or 0)
+            if value <= 0:
+                continue
+            rows.append({
+                'Участок': area if first else '',
+                'Количество': value,
+                'Критическая': 0,
+                'Неполные данные': 0,
+                'Предупреждение': 0,
+                'Тип': severity,
+            })
+            first = False
+        if not first:
+            rows.append({'Участок': '', 'Количество': None, 'Критическая': None,
+                         'Неполные данные': None, 'Предупреждение': None, 'Тип': None})
+    if rows and rows[-1]['Тип'] is None:
+        rows.pop()
+    if not rows:
+        return False
+    data = pd.DataFrame(rows)
+    start_row = data_ws.max_row + 2 if data_ws.max_row else 1
+    bounds = _write_data_table(
+        data_ws, 1, start_row, data, 'Участок',
+        ['Количество', 'Критическая', 'Неполные данные', 'Предупреждение'],
+        ['Количество', *severities],
+    )
+    min_row, max_row, min_col, max_col = bounds
+    chart = _chart_base('Открытые проблемы качества по участкам', width=17.0, height=8.0)
+    chart.legend.position = 'r'
+    chart.legend.overlay = False
+    chart.gapWidth = 55
+    chart.x_axis.title = 'Участок'
+    chart.y_axis.title = 'Проблемы, шт'
+    _position_value_axis_title(chart)
+    chart.x_axis.tickLblPos = 'low'
+    chart.x_axis.delete = False
+    chart.y_axis.delete = False
+    data_ref = Reference(data_ws, min_col=min_col + 1, max_col=max_col, min_row=min_row, max_row=max_row)
+    cats = Reference(data_ws, min_col=min_col, min_row=min_row + 1, max_row=max_row)
+    chart.add_data(data_ref, titles_from_data=True)
+    chart.set_categories(cats)
+    # The first series contains the real bars and has a per-point colour.
+    chart.series[0].data_points = [
+        DataPoint(idx=i, spPr=GraphicalProperties(solidFill=colors.get(kind, '4472C4')))
+        for i, kind in enumerate(data['Тип'].tolist()) if kind
+    ]
+    # Helper series contain only zeros: they create native legend swatches,
+    # but do not add visible columns or alter the compact bar placement.
+    for idx, severity in enumerate(severities, start=1):
+        series = chart.series[idx]
+        series.tx = SeriesLabel(v=severity)
+        series.graphicalProperties.solidFill = colors[severity]
+        series.graphicalProperties.line.solidFill = colors[severity]
+    # Hide the generic "Количество" entry; retain only the three severity keys.
+    chart.legend.legendEntry = [LegendEntry(idx=0, delete=True)]
+    values = [int(v) for v in data['Количество'].dropna().tolist()]
+    chart.y_axis.scaling.min = 0
+    chart.y_axis.scaling.max = max(1, max(values, default=0))
+    chart.y_axis.majorUnit = 1
+    chart.y_axis.numFmt = '0'
+    chart.y_axis.majorGridlines = ChartLines()
+    ws.add_chart(chart, anchor)
+    return True
+
+def _chart_inputs(prep, weld, docs, issues, kpis, previous_kpis=None):
     # Keep transformations identical to the CEO dashboard.
     prep_valid = prep.copy()
     if not prep_valid.empty:
@@ -212,32 +343,32 @@ def _chart_inputs(prep, weld, docs, issues, kpis):
     docs_trend = (docs_valid.groupby('date', as_index=False)[['plan_docs', 'fact_docs']].sum()
                   if not docs_valid.empty else pd.DataFrame(columns=['date', 'plan_docs', 'fact_docs']))
 
-    p, d = kpis['preparation'], kpis['documentation']
-    compare = pd.DataFrame([
-        {'Участок': 'Заготовка', 'Выполнение, %': p['completion']},
-        {'Участок': 'Документация', 'Выполнение, %': d['completion']},
-    ]).dropna()
+    compare_rows = []
+    period_sets = [('Текущий период', kpis)]
+    if previous_kpis is not None:
+        period_sets.insert(0, ('Предыдущий период', previous_kpis))
+    for period_label, metrics in period_sets:
+        for area, key in [('Заготовка', 'preparation'), ('Документация', 'documentation')]:
+            value = metrics[key]['completion']
+            if value is not None:
+                compare_rows.append({'Период': period_label, 'Участок': area, 'Выполнение, %': value})
+    compare = pd.DataFrame(compare_rows)
 
     active = issues[issues['status'].eq('open')].copy() if not issues.empty and 'status' in issues else pd.DataFrame()
+    issue_areas = ['Заготовка', 'Сварка', 'Документация']
+    ordered = ['Критическая', 'Неполные данные', 'Предупреждение']
     if not active.empty:
         issue = active.groupby(['source_type', 'severity']).size().reset_index(name='Количество')
         issue['Участок'] = issue['source_type'].map({'preparation': 'Заготовка', 'welding': 'Сварка', 'documentation': 'Документация'}).fillna(issue['source_type'])
         issue['Тип проблемы'] = issue['severity'].map({'error': 'Критическая', 'incomplete': 'Неполные данные', 'warning': 'Предупреждение'}).fillna(issue['severity'])
-        issue = issue.pivot_table(index='Участок', columns='Тип проблемы', values='Количество', aggfunc='sum', fill_value=0).reset_index()
-        ordered = ['Критическая', 'Неполные данные', 'Предупреждение']
-        for col in ordered:
-            if col not in issue:
-                issue[col] = 0
-        issue = issue[['Участок'] + ordered]
-        area_order = {'Заготовка': 0, 'Сварка': 1, 'Документация': 2}
-        issue['_order'] = issue['Участок'].map(area_order).fillna(99)
-        issue = issue.sort_values('_order').drop(columns='_order').reset_index(drop=True)
+        issue = issue.pivot_table(index='Участок', columns='Тип проблемы', values='Количество', aggfunc='sum', fill_value=0)
+        issue = issue.reindex(index=issue_areas, columns=ordered, fill_value=0).reset_index()
     else:
-        issue = pd.DataFrame(columns=['Участок', 'Критическая', 'Неполные данные', 'Предупреждение'])
+        issue = pd.DataFrame(columns=['Участок'] + ordered)
     return prep_batch, prep_trend, weld_batch, docs_trend, compare, issue
 
 
-def create_excel_report(prep, weld, docs, issues, kpis, start_date, end_date):
+def create_excel_report(prep, weld, docs, issues, kpis, start_date, end_date, previous_kpis=None):
     output = BytesIO()
     summary_rows = [
         {'Участок': 'Заготовка', 'План': kpis['preparation']['plan'], 'Факт': kpis['preparation']['fact'],
@@ -276,23 +407,51 @@ def create_excel_report(prep, weld, docs, issues, kpis, start_date, end_date):
         chart_ws['A1'] = 'Графики панели генерального директора'
         chart_ws['A1'].font = Font(size=18, bold=True, color='FFFFFF')
         chart_ws['A1'].fill = PatternFill('solid', fgColor='1F4E78')
-        chart_ws.merge_cells('A1:W1')
+        chart_ws.merge_cells('A1:Z1')
         chart_ws['A2'] = f'Период: {start_date:%d.%m.%Y} — {end_date:%d.%m.%Y}. Состав и расчёты соответствуют панели генерального директора.'
         chart_ws['A2'].font = Font(italic=True, color='666666')
-        for col in range(1, 24):
+        for col in range(1, 27):
             chart_ws.column_dimensions[get_column_letter(col)].width = 11
+        chart_ws.column_dimensions['U'].width = 3
+        chart_ws.column_dimensions['V'].width = 20
         chart_ws.row_dimensions[3].height = 8
         for row in (21, 39, 57):
             chart_ws.row_dimensions[row].height = 8
 
         data_ws = wb.create_sheet('_Данные графиков')
-        prep_batch, prep_trend, weld_batch, docs_trend, compare, issue = _chart_inputs(prep, weld, docs, issues, kpis)
-        _add_bar_chart(chart_ws, data_ws, 'Заготовка: план и факт по партиям', prep_batch, 'batch_id', ['plan_qty', 'fact_qty'], ['План', 'Факт'], 'A4')
+        prep_batch, prep_trend, weld_batch, docs_trend, compare, issue = _chart_inputs(prep, weld, docs, issues, kpis, previous_kpis)
+        warning_rows = prep.copy()
+        if not warning_rows.empty:
+            warning_rows['plan_qty'] = pd.to_numeric(warning_rows['plan_qty'], errors='coerce')
+            warning_rows['fact_qty'] = pd.to_numeric(warning_rows['fact_qty'], errors='coerce')
+            warning_rows = warning_rows[(warning_rows['plan_qty'] > 0) & (warning_rows['fact_qty'] > warning_rows['plan_qty'] * 1.5)]
+            warning_batches = set(warning_rows['batch_id'].astype(str))
+        else:
+            warning_batches = set()
+        prep_chart_added = _add_bar_chart(
+            chart_ws, data_ws, 'Заготовка: план и факт по партиям', prep_batch,
+            'batch_id', ['plan_qty', 'fact_qty'], ['План', 'Факт'], 'A4',
+            x_title='Партия', y_title='Количество, шт', highlight_categories=warning_batches,
+        )
+        if prep_chart_added and warning_batches:
+            chart_ws['A20'] = 'Красный столбец факта: в партии есть запись с фактом более 150% плана.'
+            chart_ws['A20'].font = Font(italic=True, color='C00000', size=9)
         _add_line_chart(chart_ws, data_ws, 'Заготовка: динамика плана и факта', prep_trend, 'date', ['plan_qty', 'fact_qty'], ['План', 'Факт'], 'L4')
-        _add_bar_chart(chart_ws, data_ws, 'Сварка: потребность по партиям', weld_batch.sort_values('need_qty') if not weld_batch.empty else weld_batch, 'batch_id', ['need_qty'], ['Потребность'], 'A24', horizontal=True)
+        _add_bar_chart(chart_ws, data_ws, 'Сварка: потребность по партиям', weld_batch.sort_values('need_qty', ascending=False) if not weld_batch.empty else weld_batch, 'batch_id', ['need_qty'], ['Потребность'], 'A24', horizontal=False, x_title='Партия', y_title='Потребность, шт')
         _add_line_chart(chart_ws, data_ws, 'Документация: план и факт по датам', docs_trend, 'date', ['plan_docs', 'fact_docs'], ['План', 'Факт'], 'L24', height=8.5)
-        _add_bar_chart(chart_ws, data_ws, 'Выполнение плана: сопоставимые показатели', compare, 'Участок', ['Выполнение, %'], ['Выполнение, %'], 'A44')
-        _add_bar_chart(chart_ws, data_ws, 'Открытые проблемы качества по участкам', issue, 'Участок', ['Критическая', 'Неполные данные', 'Предупреждение'], ['Критическая', 'Неполные данные', 'Предупреждение'], 'L45', horizontal=True, stacked=True)
+        if not compare.empty:
+            compare_data = compare.copy()
+            compare_data['Период'] = pd.Categorical(compare_data['Период'], ['Предыдущий период', 'Текущий период'], ordered=True)
+            compare_data = compare_data.sort_values(['Участок', 'Период'])
+            compare_pivot = compare_data.pivot(index='Участок', columns='Период', values='Выполнение, %').reset_index()
+            compare_pivot.columns.name = None
+            compare_pivot = compare_pivot.rename(columns={'Предыдущий период': 'Предыдущий период', 'Текущий период': 'Текущий период'})
+            compare_cols = ['Предыдущий период', 'Текущий период']
+            for col in compare_cols:
+                if col not in compare_pivot.columns:
+                    compare_pivot[col] = None
+            _add_bar_chart(chart_ws, data_ws, 'Выполнение плана: текущий и предыдущий периоды', compare_pivot, 'Участок', compare_cols, compare_cols, 'A44', x_title='Участок', y_title='Выполнение, %')
+        _add_issue_chart(chart_ws, data_ws, issue, anchor='L45')
         chart_ws.freeze_panes = 'A4'
         # Print the dashboard without splitting charts horizontally. Two pages
         # vertically preserve readable chart size while keeping a fixed layout.
@@ -301,7 +460,7 @@ def create_excel_report(prep, weld, docs, issues, kpis, start_date, end_date):
         chart_ws.page_setup.orientation = 'landscape'
         chart_ws.page_setup.fitToWidth = 1
         chart_ws.page_setup.fitToHeight = 2
-        chart_ws.print_area = 'A1:W62'
+        chart_ws.print_area = 'A1:Z62'
         chart_ws.page_margins.left = 0.25
         chart_ws.page_margins.right = 0.25
         chart_ws.page_margins.top = 0.35

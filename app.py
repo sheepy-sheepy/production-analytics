@@ -1,7 +1,8 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import re
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy import select
 
@@ -295,6 +296,16 @@ def render_ceo(session):
         period_keys.update((source,str(x)) for x in (df["record_id"].tolist() if "record_id" in df.columns else []))
     period_issues_all=issues[issues.apply(lambda r:(r.source_type,str(r.record_id)) in period_keys,axis=1)] if not issues.empty else issues
     kpis=build_kpis(prep,weld,docs,period_issues_all)
+    # Сравниваем с непосредственно предшествующим периодом той же длительности.
+    period_days = (end - start).days + 1
+    previous_end = start - timedelta(days=1)
+    previous_start = previous_end - timedelta(days=period_days - 1)
+    prev_prep, prev_weld, prev_docs, prev_issues = load_period_data(session, previous_start, previous_end)
+    prev_keys = set()
+    for source, df in [("preparation", prev_prep), ("welding", prev_weld), ("documentation", prev_docs)]:
+        prev_keys.update((source, str(x)) for x in (df["record_id"].tolist() if "record_id" in df.columns else []))
+    prev_period_issues = prev_issues[prev_issues.apply(lambda r: (r.source_type, str(r.record_id)) in prev_keys, axis=1)] if not prev_issues.empty else prev_issues
+    prev_kpis = build_kpis(prev_prep, prev_weld, prev_docs, prev_period_issues)
     active=period_issues_all[period_issues_all.status.eq("open")] if not period_issues_all.empty else period_issues_all
     prep_open=int((active.source_type=="preparation").sum()) if not active.empty else 0
     weld_open=int((active.source_type=="welding").sum()) if not active.empty else 0
@@ -350,30 +361,66 @@ def render_ceo(session):
         docs_trend = docs_trend.melt(id_vars="Дата", value_vars=["plan_docs", "fact_docs"], var_name="Показатель", value_name="Количество")
         docs_trend["Показатель"] = docs_trend["Показатель"].map({"plan_docs": "План", "fact_docs": "Факт"})
 
-    # 4. Сравнение только сопоставимых процентов выполнения.
-    compare = pd.DataFrame([
-        {"Участок": "Заготовка", "Выполнение, %": p["completion"]},
-        {"Участок": "Документация", "Выполнение, %": d["completion"]},
-    ]).dropna()
+    # Партии, где хотя бы одна запись заготовки превысила план более чем на 50%.
+    prep_warning_batches = set()
+    if not prep.empty:
+        warning_rows = prep.copy()
+        warning_rows["plan_qty"] = pd.to_numeric(warning_rows["plan_qty"], errors="coerce")
+        warning_rows["fact_qty"] = pd.to_numeric(warning_rows["fact_qty"], errors="coerce")
+        warning_rows = warning_rows[
+            warning_rows["plan_qty"].notna() & warning_rows["fact_qty"].notna()
+            & (warning_rows["plan_qty"] > 0) & (warning_rows["fact_qty"] > warning_rows["plan_qty"] * 1.5)
+        ]
+        prep_warning_batches = set(warning_rows["batch_id"].astype(str))
 
-    # 5. Открытые проблемы качества по участкам и типам.
+    # 4. Сравнение только сопоставимых процентов выполнения в двух равных периодах.
+    compare_rows = []
+    for label, metrics in [("Предыдущий период", prev_kpis), ("Текущий период", kpis)]:
+        for area, key in [("Заготовка", "preparation"), ("Документация", "documentation")]:
+            value = metrics[key]["completion"]
+            if value is not None:
+                compare_rows.append({"Период": label, "Участок": area, "Выполнение, %": value})
+    compare = pd.DataFrame(compare_rows)
+
+    # 5. Открытые проблемы качества: фиксированный порядок участков и типов.
+    # Сгруппированные (не накопительные) столбцы не перекрывают значения друг друга.
+    issue_areas = ["Заготовка", "Сварка", "Документация"]
+    issue_types = ["Критическая", "Неполные данные", "Предупреждение"]
     issue_chart = pd.DataFrame()
     if not active.empty:
-        issue_chart = active.groupby(["source_type", "severity"]).size().reset_index(name="Количество")
-        issue_chart["Участок"] = issue_chart["source_type"].map({"preparation": "Заготовка", "welding": "Сварка", "documentation": "Документация"}).fillna(issue_chart["source_type"])
-        issue_chart["Тип проблемы"] = issue_chart["severity"].map({"error": "Критическая", "incomplete": "Неполные данные", "warning": "Предупреждение"}).fillna(issue_chart["severity"])
+        issue_counts = active.groupby(["source_type", "severity"]).size().reset_index(name="Количество")
+        issue_counts["Участок"] = issue_counts["source_type"].map({"preparation": "Заготовка", "welding": "Сварка", "documentation": "Документация"}).fillna(issue_counts["source_type"])
+        issue_counts["Тип проблемы"] = issue_counts["severity"].map({"error": "Критическая", "incomplete": "Неполные данные", "warning": "Предупреждение"}).fillna(issue_counts["severity"])
+        issue_pivot = issue_counts.pivot_table(index="Участок", columns="Тип проблемы", values="Количество", aggfunc="sum", fill_value=0)
+        issue_pivot = issue_pivot.reindex(index=issue_areas, columns=issue_types, fill_value=0)
+        issue_chart = issue_pivot.reset_index()
+        # Не показываем участок, если по нему нет проблем ни одного типа.
+        issue_chart = issue_chart.loc[issue_chart[issue_types].sum(axis=1) > 0]
 
     left, right = st.columns(2)
     with left:
         if not prep_valid.empty:
-            by_batch = prep_valid.groupby("batch_id", as_index=False)[["plan_qty", "fact_qty"]].sum()
-            by_batch = by_batch.rename(columns={"batch_id": "Партия", "plan_qty": "План", "fact_qty": "Факт"}).melt(id_vars="Партия", var_name="Показатель", value_name="Количество")
-            st.plotly_chart(px.bar(by_batch, x="Партия", y="Количество", color="Показатель", barmode="group", title="Заготовка: план и факт по партиям"), use_container_width=True)
+            batch_totals = prep_valid.groupby("batch_id", as_index=False)[["plan_qty", "fact_qty"]].sum()
+            batch_totals = batch_totals.rename(columns={"batch_id": "Партия", "plan_qty": "План", "fact_qty": "Факт"})
+            by_batch = batch_totals.melt(id_vars="Партия", var_name="Показатель", value_name="Количество")
+            prep_fig = px.bar(by_batch, x="Партия", y="Количество", color="Показатель", barmode="group", title="Заготовка: план и факт по партиям", labels={"Количество": "Количество, шт"})
+            warning_points = batch_totals[batch_totals["Партия"].astype(str).isin(prep_warning_batches)]
+            if not warning_points.empty:
+                prep_fig.add_trace(go.Scatter(
+                    x=warning_points["Партия"], y=warning_points["Факт"],
+                    mode="markers+text", name="Превышение >150%",
+                    marker=dict(symbol="triangle-up", size=13, color="#C00000", line=dict(width=1, color="white")),
+                    text=[">150%" for _ in range(len(warning_points))], textposition="top center",
+                    hovertemplate="Партия %{x}<br>Факт: %{y}<br>В одной или нескольких записях факт >150% плана<extra></extra>",
+                ))
+            st.plotly_chart(prep_fig, use_container_width=True)
+            if not warning_points.empty:
+                st.caption("Красный маркер означает: в партии есть запись, где факт превышает план более чем на 50%. Такие допустимые по числовому формату записи остаются в KPI, но требуют проверки.")
         else:
             st.info("Нет полных числовых данных плана и факта заготовки по партиям.")
     with right:
         if not prep_trend.empty:
-            st.plotly_chart(px.line(prep_trend, x="Дата", y="Количество", color="Показатель", markers=True, title="Заготовка: динамика плана и факта", labels={"Дата": "Дата", "Количество": "Количество", "Показатель": "Показатель"}), use_container_width=True)
+            st.plotly_chart(px.line(prep_trend, x="Дата", y="Количество", color="Показатель", markers=True, title="Заготовка: динамика плана и факта", labels={"Дата": "Дата", "Количество": "Количество, шт", "Показатель": "Показатель"}), use_container_width=True)
         else:
             st.info("Нет данных для динамики заготовки.")
 
@@ -381,12 +428,23 @@ def render_ceo(session):
     with left:
         if not weld_chart.empty:
             weld_chart = weld_chart.rename(columns={"batch_id": "Партия", "need_qty": "Потребность"})
-            st.plotly_chart(px.bar(weld_chart.sort_values("Потребность"), x="Потребность", y="Партия", orientation="h", title="Сварка: потребность по партиям"), use_container_width=True)
+            weld_fig = px.bar(
+                weld_chart.sort_values("Потребность", ascending=False),
+                x="Партия",
+                y="Потребность",
+                title="Сварка: потребность по партиям",
+                labels={"Потребность": "Потребность, шт", "Партия": "Партия"},
+            )
+            # Вертикальные столбцы; промежуточные значения читаются по
+            # горизонтальным и вертикальным линиям сетки.
+            weld_fig.update_xaxes(showgrid=True, zeroline=True)
+            weld_fig.update_yaxes(showgrid=True, zeroline=True, rangemode="tozero", tickformat=".0f")
+            st.plotly_chart(weld_fig, use_container_width=True)
         else:
             st.info("Нет допустимых значений потребности сварки за выбранный период.")
     with right:
         if not docs_trend.empty:
-            st.plotly_chart(px.line(docs_trend, x="Дата", y="Количество", color="Показатель", markers=True, title="Документация: план и факт по датам", labels={"Дата": "Дата", "Количество": "Количество", "Показатель": "Показатель"}), use_container_width=True)
+            st.plotly_chart(px.line(docs_trend, x="Дата", y="Количество", color="Показатель", markers=True, title="Документация: план и факт по датам", labels={"Дата": "Дата", "Количество": "Количество, шт", "Показатель": "Показатель"}), use_container_width=True)
         else:
             st.info("Нет полных числовых данных плана и факта документации.")
 
@@ -394,20 +452,65 @@ def render_ceo(session):
     with left:
         if not compare.empty:
             upper = max(100, float(compare["Выполнение, %"].max()) * 1.1)
-            st.plotly_chart(px.bar(compare, x="Участок", y="Выполнение, %", title="Выполнение плана: сопоставимые показатели", text_auto=".1f", range_y=[0, upper]), use_container_width=True)
-            st.caption("Сварка не включена: в исходной модели для неё есть потребность, но нет пары «план/факт».")
+            compare_fig = px.bar(compare, x="Участок", y="Выполнение, %", color="Период", barmode="group", title="Выполнение плана: текущий и предыдущий периоды", text_auto=".1f", range_y=[0, upper])
+            compare_fig.update_yaxes(title="Выполнение, %", rangemode="tozero")
+            st.plotly_chart(compare_fig, use_container_width=True)
+            st.caption(f"Сравниваются равные по длительности периоды: {previous_start:%d.%m.%Y}–{previous_end:%d.%m.%Y} и {start:%d.%m.%Y}–{end:%d.%m.%Y}. Сварка не включена: для неё нет пары «план/факт». Проценты заготовки и документации следует оценивать по отдельности.")
         else:
-            st.info("Нет данных для сравнения выполнения плана.")
+            st.info("Нет данных для сравнения выполнения плана в текущем и предыдущем периодах.")
     selected_issue_source = None
     with right:
         if not issue_chart.empty:
-            issue_fig = px.bar(
-                issue_chart, x="Количество", y="Участок", color="Тип проблемы",
-                orientation="h", barmode="stack",
+            issue_colors = {
+                "Критическая": "#C00000",
+                "Неполные данные": "#A5A5A5",
+                "Предупреждение": "#ED7D31",
+            }
+            # Раскладываем только существующие типы проблем внутри каждого участка.
+            # В отличие от barmode="group", это не резервирует пустые слоты для нулевых значений.
+            issue_fig = go.Figure()
+            visible_areas = issue_chart["Участок"].tolist()
+            area_positions = {area: i for i, area in enumerate(visible_areas)}
+            for issue_type in issue_types:
+                xs, ys, widths = [], [], []
+                for _, row in issue_chart.iterrows():
+                    value = int(row[issue_type])
+                    if value <= 0:
+                        continue
+                    area = row["Участок"]
+                    present_types = [
+                        kind for kind in issue_types
+                        if int(row[kind]) > 0
+                    ]
+                    slot = present_types.index(issue_type)
+                    # Фиксированная ширина: один тип остаётся узким и стоит по центру;
+                    # несколько типов располагаются вплотную симметрично относительно центра участка.
+                    bar_width = 0.8 / len(issue_types)
+                    x = area_positions[area] + (slot - (len(present_types) - 1) / 2) * bar_width
+                    xs.append(x)
+                    ys.append(value)
+                    widths.append(bar_width)
+                if xs:
+                    issue_fig.add_trace(go.Bar(
+                        x=xs, y=ys, width=widths,
+                        name=issue_type,
+                        marker_color=issue_colors[issue_type],
+                    ))
+            issue_fig.update_layout(
                 title="Открытые проблемы качества по участкам",
-                category_orders={"Участок": ["Заготовка", "Сварка", "Документация"]},
+                barmode="overlay",
+                xaxis=dict(
+                    title="Участок",
+                    tickmode="array",
+                    tickvals=list(area_positions.values()),
+                    ticktext=visible_areas,
+                    range=[-0.5, len(visible_areas) - 0.5],
+                ),
+                yaxis=dict(title="Проблемы, шт", tickmode="linear", dtick=1, tickformat="d", rangemode="tozero"),
+                legend_title_text="Тип проблемы",
             )
             st.plotly_chart(issue_fig, use_container_width=True)
+            st.caption("Показано количество открытых замечаний, а не количество уникальных затронутых записей: у одной записи может быть несколько замечаний.")
         else:
             st.info("В выбранном периоде нет открытых проблем качества.")
 
@@ -447,7 +550,7 @@ def render_ceo(session):
             period_issues = period_issues[period_issues.source_type == chosen_source]
         st.caption(f"Показано открытых проблем: {len(period_issues)}")
         st.dataframe(period_issues, use_container_width=True, hide_index=True)
-    report=create_excel_report(prep,weld,docs,report_issues,kpis,start,end)
+    report=create_excel_report(prep,weld,docs,report_issues,kpis,start,end,previous_kpis=prev_kpis)
     st.download_button("⬇ Скачать отчёт Excel",data=report,file_name=f"management_report_{start}_{end}.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",type="primary")
 
