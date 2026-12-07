@@ -45,6 +45,19 @@ def _position_value_axis_title(chart):
         chart.y_axis.tickLblPos = 'nextTo'
 
 
+def _position_category_axis_title(chart):
+    """Keep the category-axis title below tick labels and centred under the plot.
+
+    Excel's native axis-title placement centres the horizontal-axis title under
+    the plot area, inside the chart boundary. Disabling overlay reserves room
+    for it below the category tick labels without fragile manual XML layouts.
+    """
+    if chart.x_axis.title:
+        chart.x_axis.title.overlay = False
+        chart.x_axis.tickLblPos = 'low'
+        chart.x_axis.delete = False
+
+
 def _nice_axis(axis, values, number_format='#,##0.##'):
     vals = [float(v) for v in values if pd.notna(v)]
     maximum = max(vals, default=0)
@@ -128,8 +141,7 @@ def _add_bar_chart(ws, data_ws, title, df, category_col, value_cols, labels, anc
     chart.x_axis.title = x_title
     chart.y_axis.title = y_title
     _position_value_axis_title(chart)
-    chart.x_axis.tickLblPos = 'low'
-    chart.x_axis.delete = False
+    _position_category_axis_title(chart)
     chart.y_axis.delete = False
     data_ref = Reference(data_ws, min_col=min_col + 1, max_col=max_col, min_row=min_row, max_row=max_row)
     cats = Reference(data_ws, min_col=min_col, min_row=min_row + 1, max_row=max_row)
@@ -202,8 +214,15 @@ def _add_line_chart(ws, data_ws, title, df, category_col, value_cols, labels, an
     chart.layout = None
     chart.y_axis.title = 'Количество, шт'
     _position_value_axis_title(chart)
+    # Explicit native Excel axis layout for both line charts:
+    # axis title -> numeric tick labels -> plot area. Keep automatic layout
+    # (no ManualLayout) so Excel retains the drawing/chart XML on open.
+    chart.y_axis.tickLblPos = 'nextTo'
+    chart.y_axis.majorTickMark = 'out'
+    chart.y_axis.minorTickMark = 'none'
+    chart.y_axis.title.overlay = False
     chart.x_axis.title = 'Дата'
-    chart.x_axis.tickLblPos = 'low'
+    _position_category_axis_title(chart)
     chart.x_axis.numFmt = 'dd.mm.yyyy'
     chart.x_axis.tickLblSkip = 1
     chart.x_axis.tickMarkSkip = 1
@@ -231,6 +250,15 @@ def _add_line_chart(ws, data_ws, title, df, category_col, value_cols, labels, an
         series.graphicalProperties.line.prstDash = 'solid'
         series.graphicalProperties.line.width = 22860  # 1.8 pt
     _nice_axis(chart.y_axis, [v for col in value_cols for v in data[col].tolist() if pd.notna(v)])
+    # Force Excel to render the numeric scale labels and major tick marks.
+    # Some Excel builds suppress auto-generated labels for line charts when
+    # the value-axis title is present unless these axis properties are explicit.
+    chart.y_axis.delete = False
+    chart.y_axis.tickLblPos = 'nextTo'
+    chart.y_axis.majorTickMark = 'out'
+    chart.y_axis.minorTickMark = 'none'
+    chart.y_axis.crosses = 'autoZero'
+    chart.y_axis.numFmt = '#,##0.##'
     ws.add_chart(chart, anchor)
     return True
 
@@ -286,8 +314,7 @@ def _add_issue_chart(ws, data_ws, issue_df, anchor='L45'):
     chart.x_axis.title = 'Участок'
     chart.y_axis.title = 'Проблемы, шт'
     _position_value_axis_title(chart)
-    chart.x_axis.tickLblPos = 'low'
-    chart.x_axis.delete = False
+    _position_category_axis_title(chart)
     chart.y_axis.delete = False
     data_ref = Reference(data_ws, min_col=min_col + 1, max_col=max_col, min_row=min_row, max_row=max_row)
     cats = Reference(data_ws, min_col=min_col, min_row=min_row + 1, max_row=max_row)
